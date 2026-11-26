@@ -1,17 +1,17 @@
 """
-order-service (Cổng 8003) - Application Zone 4
-- Kết nối tới database riêng `order_db` (chứa bảng `orders` và `order_items`).
-- Được cấp quyền đọc `ecommerce.products` và chỉ UPDATE được cột `stock` (không sửa được `price`).
-- Hoàn toàn không có quyền truy cập vào `payment_db` (`user_wallets`, `payments`) hay `ecommerce.users`.
-- Khi tạo đơn hàng:
-  1. Lưu đơn vào `order_db.orders` ở trạng thái 'pending' và trừ tồn kho (`ecommerce.products.stock`).
-  2. Gọi Đông-Tây (East-West) sang `payment-service` (Zone 5 - PCI-DSS) qua mạng riêng
-     `order_payment_net` kèm Xác thực Kép (User JWT + X-Service-Key) để xử lý thanh toán.
+order-service (Cổng 8003) - Application Zone (Order & Payment)
+- Kết nối tới database riêng `order_db` (chứa `orders`, `order_items`, `user_wallets`, `payments`).
+- Cô lập hoàn toàn theo mô hình Bắc - Nam (North-South Only, Zero East-West).
+- Dùng tài khoản MySQL `order_user` (Least Privilege & Column-Level Privilege):
+    + CRUD trên `order_db.orders` và `order_db.order_items`.
+    + SELECT, INSERT trên `order_db.payments` (không xóa/sửa được lịch sử giao dịch).
+    + SELECT trên `order_db.user_wallets` và CHỈ UPDATE được cột `balance` (không sửa được `credit_limit` hay `status`).
+    + SELECT trên `ecommerce.products` và CHỈ UPDATE được cột `stock` (không sửa được `price`).
+    + Hoàn toàn không có quyền truy cập `ecommerce.users`.
 """
-import json
 import os
-import urllib.error
-import urllib.request
+import time
+import uuid
 import mysql.connector
 import jwt
 from fastapi import FastAPI, HTTPException, Header
@@ -34,8 +34,6 @@ DB_CONFIG = {
 
 JWT_SECRET = os.getenv("JWT_SECRET", "zta-lab-super-secret-change-me")
 JWT_ALGORITHM = "HS256"
-PAYMENT_SERVICE_URL = os.getenv("PAYMENT_SERVICE_URL", "http://payment-service:8004")
-INTERNAL_SERVICE_KEY = os.getenv("INTERNAL_SERVICE_KEY", "zta-internal-order-to-payment-key-2026")
 
 
 def get_connection():
@@ -46,6 +44,7 @@ def require_user(authorization: Optional[str] = Header(None)):
     """
     *** CÀI CẮM CHO ZTA ***
     Middleware kiểm tra header Authorization: Bearer <JWT>.
+    Luôn trích xuất user_id từ JWT đã xác thực để chống giả mạo định danh (IDOR).
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Thiếu hoặc sai định dạng header Authorization")
@@ -59,58 +58,17 @@ def require_user(authorization: Optional[str] = Header(None)):
     return payload
 
 
-def call_payment_service(path: str, method: str, authorization: str, body: Optional[dict] = None) -> dict:
-    """Gọi Đông-Tây sang payment-service qua phân đoạn mạng riêng order_payment_net."""
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
-        f"{PAYMENT_SERVICE_URL}{path}",
-        data=data,
-        method=method,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": authorization,
-            "X-Service-Key": INTERNAL_SERVICE_KEY,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", "replace")
-        try:
-            detail = json.loads(err_body).get("detail", err_body)
-        except Exception:
-            detail = err_body
-        raise HTTPException(status_code=e.code, detail=f"Payment Service từ chối: {detail}")
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Không thể kết nối tới payment-service: {e}")
-
-
-def compensate_failed_order(order_id: int, checked_items: list) -> None:
-    """
-    Giao dịch Bù trừ (Saga Compensating Transaction):
-    Khi payment-service từ chối thanh toán hoặc mất kết nối, tự động hoàn trả lại
-    số lượng tồn kho (ecommerce.products.stock) và đổi trạng thái đơn sang 'cancelled'.
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        conn.start_transaction()
-        for product_id, quantity, _ in checked_items:
-            cursor.execute(
-                "UPDATE ecommerce.products SET stock = stock + %s WHERE id = %s",
-                (quantity, product_id),
-            )
-        cursor.execute(
-            "UPDATE orders SET status = 'cancelled' WHERE id = %s AND status = 'pending'",
-            (order_id,),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-    finally:
-        cursor.close()
-        conn.close()
+def mask_card(card_number: Optional[str], method: str, default_masked: str = "****-****-****-4242") -> str:
+    """Che giấu số thẻ theo chuẩn PCI-DSS, chỉ giữ 4 số cuối."""
+    if method == "cod":
+        return "COD-CASH"
+    if method == "vietqr":
+        return "VIETQR-NAPAS"
+    if card_number:
+        digits = "".join(ch for ch in card_number if ch.isdigit())
+        if len(digits) >= 4:
+            return f"****-****-****-{digits[-4:]}"
+    return default_masked
 
 
 class OrderItemIn(BaseModel):
@@ -129,6 +87,34 @@ def health():
     return {"status": "ok", "service": "order-service", "database": DB_CONFIG["database"]}
 
 
+@app.get("/api/orders/wallet")
+def get_user_wallet(authorization: Optional[str] = Header(None)):
+    """Truy vấn thông tin Ví & Thẻ của người dùng trực tiếp từ order_db.user_wallets."""
+    payload = require_user(authorization)
+    user_id = payload["user_id"]
+
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT user_id, balance, credit_limit, card_holder, card_masked, bank_name, status, updated_at
+            FROM user_wallets
+            WHERE user_id = %s
+            """,
+            (user_id,),
+        )
+        wallet = cursor.fetchone()
+        if not wallet:
+            raise HTTPException(status_code=404, detail="Không tìm thấy ví thanh toán của người dùng")
+        wallet["balance"] = float(wallet["balance"])
+        wallet["credit_limit"] = float(wallet["credit_limit"])
+        return {"wallet": wallet}
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @app.post("/api/orders")
 def create_order(order: OrderIn, authorization: Optional[str] = Header(None)):
     payload = require_user(authorization)
@@ -136,6 +122,12 @@ def create_order(order: OrderIn, authorization: Optional[str] = Header(None)):
 
     if not order.items:
         raise HTTPException(status_code=400, detail="Đơn hàng không có sản phẩm")
+
+    for item in order.items:
+        if item.quantity <= 0:
+            raise HTTPException(status_code=400, detail="Số lượng sản phẩm phải lớn hơn 0")
+
+    method = order.payment_method if order.payment_method in ("credit_card", "vietqr", "cod") else "credit_card"
 
     conn = get_connection()
     cursor = conn.cursor(dictionary=True)
@@ -161,11 +153,65 @@ def create_order(order: OrderIn, authorization: Optional[str] = Header(None)):
             total_price += unit_price * item.quantity
             checked_items.append((item.product_id, item.quantity, unit_price))
 
-        # Bước 1: Tạo đơn ở trạng thái 'pending' trong order_db.orders
+        # Khóa dòng Ví thanh toán của người dùng trong order_db.user_wallets
+        cursor.execute(
+            """
+            SELECT id, user_id, balance, credit_limit, card_holder, card_masked, bank_name, status
+            FROM user_wallets
+            WHERE user_id = %s
+            FOR UPDATE
+            """,
+            (user_id,),
+        )
+        wallet = cursor.fetchone()
+        if not wallet:
+            raise HTTPException(status_code=404, detail="Tài khoản người dùng chưa có ví thanh toán")
+
+        balance_before = float(wallet["balance"])
+        card_masked = mask_card(order.card_number, method, wallet["card_masked"])
+
+        # Nếu Ví bị khóa hoặc Không đủ số dư: bảo toàn tồn kho (không trừ stock), ghi nhận đơn cancelled & payment failed
+        if wallet["status"] != "active" or balance_before < total_price:
+            cursor.execute(
+                """
+                INSERT INTO orders (user_id, total_price, status)
+                VALUES (%s, %s, 'cancelled')
+                """,
+                (user_id, total_price),
+            )
+            order_id = cursor.lastrowid
+
+            for product_id, quantity, unit_price in checked_items:
+                cursor.execute(
+                    "INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (%s, %s, %s, %s)",
+                    (order_id, product_id, quantity, unit_price),
+                )
+
+            tx_ref = f"TX-{int(time.time())}-{order_id}-{uuid.uuid4().hex[:6].upper()}"
+            cursor.execute(
+                """
+                INSERT INTO payments (order_id, user_id, amount, balance_after, payment_method, card_masked, transaction_ref, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'failed')
+                """,
+                (order_id, user_id, total_price, balance_before, method, card_masked, tx_ref),
+            )
+            conn.commit()
+
+            if wallet["status"] != "active":
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Ví thanh toán của bạn đang bị khóa (Đã tự động bảo toàn tồn kho và hủy đơn #{order_id})",
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Số dư ví thanh toán không đủ (Hiện có: {balance_before:,.0f} đ, Cần: {total_price:,.0f} đ) (Đã tự động bảo toàn tồn kho và hủy đơn #{order_id})",
+            )
+
+        # Thanh toán hợp lệ: thực hiện đồng bộ ACID trong cùng Transaction
         cursor.execute(
             """
             INSERT INTO orders (user_id, total_price, status)
-            VALUES (%s, %s, 'pending')
+            VALUES (%s, %s, 'paid')
             """,
             (user_id, total_price),
         )
@@ -181,44 +227,53 @@ def create_order(order: OrderIn, authorization: Optional[str] = Header(None)):
                 (quantity, product_id),
             )
 
+        cursor.execute(
+            "UPDATE user_wallets SET balance = balance - %s WHERE user_id = %s",
+            (total_price, user_id),
+        )
+        balance_after = round(balance_before - total_price, 2)
+
+        tx_ref = f"TX-{int(time.time())}-{order_id}-{uuid.uuid4().hex[:6].upper()}"
+        cursor.execute(
+            """
+            INSERT INTO payments (order_id, user_id, amount, balance_after, payment_method, card_masked, transaction_ref, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'success')
+            """,
+            (order_id, user_id, total_price, balance_after, method, card_masked, tx_ref),
+        )
+        payment_id = cursor.lastrowid
+
         conn.commit()
+
+        return {
+            "order_id": order_id,
+            "total_price": total_price,
+            "status": "paid",
+            "payment": {
+                "payment_id": payment_id,
+                "order_id": order_id,
+                "amount": total_price,
+                "balance_before": balance_before,
+                "balance_after": balance_after,
+                "card_holder": wallet["card_holder"],
+                "bank_name": wallet["bank_name"],
+                "payment_method": method,
+                "card_masked": card_masked,
+                "transaction_ref": tx_ref,
+                "status": "success",
+            },
+        }
     except HTTPException:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         raise
     except mysql.connector.Error as e:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         raise HTTPException(status_code=500, detail=f"Lỗi cơ sở dữ liệu: {e}")
     finally:
         cursor.close()
         conn.close()
-
-    # Bước 2: Gọi Đông-Tây sang payment-service qua mạng cô lập order_payment_net
-    # Nếu thanh toán bị từ chối (VD: Ví không đủ số dư), kích hoạt Saga Rollback hoàn lại kho
-    try:
-        payment_info = call_payment_service(
-            path="/api/payments/charge",
-            method="POST",
-            authorization=authorization,
-            body={
-                "order_id": order_id,
-                "amount": total_price,
-                "payment_method": order.payment_method,
-                "card_number": order.card_number,
-            },
-        )
-    except HTTPException as exc:
-        compensate_failed_order(order_id, checked_items)
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=f"{exc.detail} (Đã tự động hoàn lại tồn kho và hủy đơn #{order_id})",
-        )
-
-    return {
-        "order_id": order_id,
-        "total_price": total_price,
-        "status": "paid",
-        "payment": payment_info,
-    }
 
 
 @app.get("/api/orders/my-orders")
@@ -245,23 +300,31 @@ def my_orders(authorization: Optional[str] = Header(None)):
         conn.close()
 
 
-@app.get("/api/orders/wallet")
-def get_user_wallet(authorization: Optional[str] = Header(None)):
-    """Truy vấn thông tin Ví & Thẻ của người dùng từ payment-service (payment_db) qua luồng Đông-Tây."""
-    require_user(authorization)
-    return call_payment_service(
-        path="/api/payments/wallet",
-        method="GET",
-        authorization=authorization,
-    )
-
-
 @app.get("/api/orders/{order_id}/payment")
 def get_order_payment(order_id: int, authorization: Optional[str] = Header(None)):
-    """Tra cứu biên lai thanh toán từ payment-service (payment_db) qua luồng Đông-Tây."""
-    require_user(authorization)
-    return call_payment_service(
-        path=f"/api/payments/order/{order_id}",
-        method="GET",
-        authorization=authorization,
-    )
+    """Tra cứu biên lai thanh toán trực tiếp từ order_db.payments (chống IDOR theo user_id)."""
+    payload = require_user(authorization)
+    user_id = payload["user_id"]
+
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT id, order_id, user_id, amount, balance_after, payment_method, card_masked, transaction_ref, status, created_at
+            FROM payments
+            WHERE order_id = %s AND user_id = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (order_id, user_id),
+        )
+        payment = cursor.fetchone()
+        if not payment:
+            raise HTTPException(status_code=404, detail="Không tìm thấy giao dịch thanh toán")
+        payment["amount"] = float(payment["amount"])
+        if payment["balance_after"] is not None:
+            payment["balance_after"] = float(payment["balance_after"])
+        return {"payment": payment}
+    finally:
+        cursor.close()
+        conn.close()

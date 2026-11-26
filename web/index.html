@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>ZTA Shop - Lab Micro-segmentation & Payment Zone</title>
+<title>ZTA Shop - Lab Zero Trust & Micro-segmentation (5 Zones)</title>
 <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-100 min-h-screen">
@@ -13,7 +13,7 @@
     <div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
         <h1 class="text-xl font-bold">🛒 ZTA Shop</h1>
-        <span class="text-xs bg-emerald-700/80 px-2.5 py-0.5 rounded-full">6 Zones · Multi-DB Isolated</span>
+        <span class="text-xs bg-emerald-700/80 px-2.5 py-0.5 rounded-full">5 Zones · 7 Subnets · Zero East-West</span>
       </div>
 
       <!-- Form đăng nhập (ẩn khi đã đăng nhập) -->
@@ -56,11 +56,11 @@
         <p class="text-slate-400 italic">Giỏ hàng trống</p>
       </div>
 
-      <!-- ===== KHU VỰC VÍ & PHƯƠNG THỨC THANH TOÁN (PAYMENT-SERVICE / payment_db) ===== -->
+      <!-- ===== KHU VỰC VÍ & PHƯƠNG THỨC THANH TOÁN (ORDER-SERVICE / order_db) ===== -->
       <div class="border-t pt-3 mt-3">
-        <label class="block text-xs font-semibold text-slate-600 mb-1.5">💳 Ví & Thẻ của tôi (`payment_db`)</label>
+        <label class="block text-xs font-semibold text-slate-600 mb-1.5">💳 Ví & Thẻ của tôi (`order_db`)</label>
 
-        <!-- Thông tin Ví (tải từ bảng payment_db.user_wallets qua payment-service) -->
+        <!-- Thông tin Ví (tải từ bảng order_db.user_wallets qua order-service) -->
         <div id="walletBox" class="bg-slate-800 text-white rounded-md p-2.5 mb-2 text-xs space-y-1">
           <p class="text-slate-300 italic">Đăng nhập để xem số dư Ví & Thẻ liên kết</p>
         </div>
@@ -72,7 +72,7 @@
         </select>
         <div id="cardBox">
           <input id="cardNumber" type="text" value="4111-2222-3333-4242"
-                 placeholder="Số thẻ (chỉ lưu 4 số cuối tại payment-service)"
+                 placeholder="Số thẻ (chỉ lưu 4 số cuối tại order-service)"
                  class="w-full px-2.5 py-1.5 rounded border border-slate-300 text-xs font-mono" />
         </div>
       </div>
@@ -102,10 +102,9 @@
 
 <script>
 // ----------------------------------------------------------------
-// Toàn bộ request từ trình duyệt đi qua Nginx Gateway (/api/...).
-// - order-service kết nối tới database `order_db` (orders, order_items).
-// - payment-service nằm ở vùng sâu (Deep Internal Zone) và kết nối tới
-//   database `payment_db` (user_wallets, payments).
+// Toàn bộ request từ trình duyệt đi qua Nginx Gateway (/api/...) theo luồng Bắc - Nam.
+// - order-service quản lý database `order_db` (orders, order_items, user_wallets, payments).
+// - Kiến trúc chặn 100% luồng Đông - Tây (Zero East-West) giữa các microservices.
 // ----------------------------------------------------------------
 let cart = []; // [{id, name, price, quantity}]
 
@@ -179,7 +178,7 @@ async function loadWallet() {
       </div>
     `;
   } catch (err) {
-    box.innerHTML = `<p class="text-red-300">Không kết nối được Ví Payment Zone (${err.message})</p>`;
+    box.innerHTML = `<p class="text-red-300">Không tải được thông tin Ví từ order_db (${err.message})</p>`;
   }
 }
 
@@ -340,7 +339,7 @@ function renderCart() {
   updateTotalsUI();
 }
 
-// ----- THANH TOÁN (ORDER-SERVICE [order_db] -> PAYMENT-SERVICE [payment_db]) -----
+// ----- ĐẶT HÀNG & THANH TOÁN (ORDER-SERVICE [order_db]) -----
 document.getElementById("checkoutBtn").addEventListener("click", async () => {
   const msg = document.getElementById("checkoutMsg");
   msg.innerHTML = "";
@@ -387,7 +386,7 @@ document.getElementById("checkoutBtn").addEventListener("click", async () => {
       <div class="font-bold text-sm">✅ Thanh toán thành công đơn #${data.order_id}</div>
       <div>• Tổng thanh toán: <b class="text-emerald-700">${money(data.total_price)}</b></div>
       <div class="border-t border-emerald-200 pt-1 mt-1 text-[11px] font-mono text-slate-600">
-        [Payment Zone · payment_db] Mã GD: <b>${pay.transaction_ref || "N/A"}</b> | PTTT: <b>${pay.card_masked || pay.payment_method || ""}</b>
+        [Order Zone · order_db] Mã GD: <b>${pay.transaction_ref || "N/A"}</b> | PTTT: <b>${pay.card_masked || pay.payment_method || ""}</b>
         ${pay.balance_after !== undefined ? `<br/>Số dư Ví còn lại: <b class="text-emerald-700">${money(pay.balance_after)}</b>` : ""}
       </div>
     `;
@@ -403,7 +402,7 @@ document.getElementById("checkoutBtn").addEventListener("click", async () => {
   }
 });
 
-// ----- LỊCH SỬ ĐƠN HÀNG & TRA CỨU BIÊN LAI PAYMENT-SERVICE -----
+// ----- LỊCH SỬ ĐƠN HÀNG & TRA CỨU BIÊN LAI (order_db) -----
 document.getElementById("myOrdersBtn").addEventListener("click", async () => {
   const box = document.getElementById("myOrdersBox");
   const token = getToken();
@@ -436,11 +435,11 @@ document.getElementById("myOrdersBtn").addEventListener("click", async () => {
       .map(
         (o) => `<div class="border-b pb-2 space-y-1">
                   <div class="flex justify-between items-center">
-                    <span class="font-semibold">#${o.id} <span class="text-xs px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">${o.status}</span></span>
+                    <span class="font-semibold">#${o.id} <span class="text-xs px-1.5 py-0.5 rounded ${o.status === 'cancelled' ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">${o.status}</span></span>
                     <span class="font-bold text-slate-800">${money(o.total_price)}</span>
                   </div>
                   <button data-order-id="${o.id}" class="view-receipt-btn text-xs text-indigo-600 hover:underline">
-                    🔍 Xem biên lai Payment Zone (payment_db)
+                    🔍 Xem biên lai giao dịch (order_db)
                   </button>
                   <div id="receipt-${o.id}" class="hidden text-[11px] font-mono bg-slate-50 p-1.5 rounded border text-slate-600"></div>
                 </div>`
@@ -456,7 +455,7 @@ document.getElementById("myOrdersBtn").addEventListener("click", async () => {
           return;
         }
         rBox.classList.remove("hidden");
-        rBox.textContent = "Đang truy vấn payment-service...";
+        rBox.textContent = "Đang truy vấn biên lai từ order-service...";
         try {
           const r = await fetch(`/api/orders/${oid}/payment`, {
             headers: { Authorization: "Bearer " + getToken() },
